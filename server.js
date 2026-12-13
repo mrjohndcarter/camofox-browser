@@ -672,6 +672,8 @@ const MAX_TABS_PER_SESSION = CONFIG.maxTabsPerSession;
 const MAX_TABS_GLOBAL = CONFIG.maxTabsGlobal;
 const HANDLER_TIMEOUT_MS = CONFIG.handlerTimeoutMs;
 const NEW_PAGE_TIMEOUT_MS = CONFIG.newPageTimeoutMs;
+// Healthy creates with a restored storageState take ~25s on a Pi 5.
+const SESSION_CREATE_TIMEOUT_MS = 60000;
 const MAX_CONCURRENT_PER_USER = CONFIG.maxConcurrentPerUser;
 const PAGE_CLOSE_TIMEOUT_MS = 5000;
 const PAGE_FORCE_CLOSE_TIMEOUT_MS = 1000;
@@ -1651,7 +1653,17 @@ async function getSession(userId, { trace = false } = {}) {
         log('info', 'session proxy assigned', { userId: key, proxy: sessionProxy.server });
       }
       await pluginEvents.emitAsync('session:creating', { userId: key, contextOptions });
-      const context = await b.newContext(contextOptions);
+      // newContext() on a browser killed mid-call (rss-pressure restart) never
+      // settles; coalesceInflight would then cache that pending promise and
+      // hang every later request for this userId until the process restarts.
+      const contextPromise = b.newContext(contextOptions);
+      let context;
+      try {
+        context = await withTimeout(contextPromise, SESSION_CREATE_TIMEOUT_MS, 'newContext');
+      } catch (err) {
+        contextPromise.then((late) => late.close()).catch(() => {});
+        throw err;
+      }
 
       let tracePath = null;
       if (trace) {
